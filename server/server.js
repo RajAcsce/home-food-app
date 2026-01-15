@@ -71,9 +71,19 @@ adminRouter.use((req, res, next) => {
 adminRouter.get('/revenue/breakdown', (req, res) => {
     console.log('[DEBUG] Hit /api/admin/revenue/breakdown');
     const queries = [
-        new Promise(resolve => db.get(`SELECT COALESCE(SUM(amount_paid), 0) as total FROM payments WHERE method = 'Cash'`, (err, row) => resolve(row ? row.total : 0))),
-        new Promise(resolve => db.get(`SELECT COALESCE(SUM(amount_paid), 0) as total FROM payments WHERE method = 'UPI'`, (err, row) => resolve(row ? row.total : 0))),
-        new Promise(resolve => db.all(`SELECT o.total_amount, p.amount_paid FROM orders o LEFT JOIN payments p ON o.id = p.order_id`, (err, rows) => {
+        new Promise(resolve => db.get(`
+            SELECT COALESCE(SUM(p.amount_paid), 0) as total 
+            FROM payments p
+            JOIN orders o ON p.order_id = o.id
+            WHERE p.method = 'Cash' AND o.status != 'Cancelled'`,
+            (err, row) => resolve(row ? row.total : 0))),
+        new Promise(resolve => db.get(`
+            SELECT COALESCE(SUM(p.amount_paid), 0) as total 
+            FROM payments p 
+            JOIN orders o ON p.order_id = o.id
+            WHERE p.method = 'UPI' AND o.status != 'Cancelled'`,
+            (err, row) => resolve(row ? row.total : 0))),
+        new Promise(resolve => db.all(`SELECT o.total_amount, p.amount_paid FROM orders o LEFT JOIN payments p ON o.id = p.order_id WHERE o.status != 'Cancelled'`, (err, rows) => {
             if (err) return resolve(0);
             let pending = 0;
             rows.forEach(r => {
@@ -105,11 +115,12 @@ adminRouter.get('/revenue/daily', (req, res) => {
         end = new Date().toISOString().split('T')[0];
     }
 
-    db.all(`SELECT date(payment_date) as date, SUM(amount_paid) as total 
-            FROM payments 
-            WHERE date(payment_date) BETWEEN ? AND ?
-            GROUP BY date(payment_date) 
-            ORDER BY date(payment_date) ASC`,
+    db.all(`SELECT date(p.payment_date) as date, SUM(p.amount_paid) as total 
+            FROM payments p
+            JOIN orders o ON p.order_id = o.id
+            WHERE date(p.payment_date) BETWEEN ? AND ? AND o.status != 'Cancelled'
+            GROUP BY date(p.payment_date) 
+            ORDER BY date(p.payment_date) ASC`,
         [start, end], (err, rows) => {
             if (err) return res.status(500).json({ error: err.message });
             const result = [];
@@ -142,6 +153,47 @@ adminRouter.get('/users/:mobile/orders', (req, res) => {
             });
         }));
         Promise.all(promises).then(orders => res.json(orders));
+    });
+});
+
+// User: Update Order
+app.put('/api/orders/:id', requireUser, (req, res) => {
+    const { id } = req.params;
+    const { items, total_amount, delivery_slot, delivery_date } = req.body;
+    const mobile = req.session.userMobile;
+
+    // Verify ownership and status
+    db.get("SELECT * FROM orders WHERE id = ? AND user_mobile = ?", [id, mobile], (err, order) => {
+        if (err) return res.status(500).json({ error: err.message });
+        if (!order) return res.status(404).json({ error: 'Order not found' });
+
+        const allowedStatuses = ['Pending', 'Accepted', 'Preparing'];
+        if (!allowedStatuses.includes(order.status)) {
+            return res.status(400).json({ error: `Cannot update order with status: ${order.status}` });
+        }
+
+        // Start Update
+        // 1. Update Order Details
+        db.run("UPDATE orders SET total_amount = ?, delivery_slot = ?, delivery_date = ? WHERE id = ?",
+            [total_amount, delivery_slot, delivery_date, id], (err) => {
+                if (err) return res.status(500).json({ error: err.message });
+
+                // 2. Update Payment Amount (expecting payment to be updated later if needed, but keeping Amount in sync with Order Total)
+                db.run("UPDATE payments SET amount = ? WHERE order_id = ?", [total_amount, id]);
+
+                // 3. Replace Order Items
+                db.run("DELETE FROM order_items WHERE order_id = ?", [id], (err) => {
+                    if (err) return res.status(500).json({ error: err.message });
+
+                    const stmt = db.prepare("INSERT INTO order_items (order_id, product_id, product_name, quantity, unit_price, total_price) VALUES (?, ?, ?, ?, ?, ?)");
+                    items.forEach(item => {
+                        stmt.run(id, item.id, item.name, item.quantity, item.price, item.quantity * item.price);
+                    });
+                    stmt.finalize();
+
+                    res.json({ message: 'Order updated successfully', orderId: id });
+                });
+            });
     });
 });
 
@@ -449,7 +501,12 @@ adminRouter.get('/stats', (req, res) => {
     const queries = [
         new Promise(resolve => db.get("SELECT COUNT(*) as count FROM users", (err, row) => resolve({ type: 'users', val: row ? row.count : 0 }))),
         new Promise(resolve => db.get("SELECT COUNT(*) as count FROM orders", (err, row) => resolve({ type: 'orders', val: row ? row.count : 0 }))),
-        new Promise(resolve => db.get("SELECT SUM(amount) as total FROM payments WHERE status = 'Paid'", (err, row) => resolve({ type: 'revenue', val: row ? (row.total || 0) : 0 }))),
+        new Promise(resolve => db.get(`
+            SELECT SUM(p.amount_paid) as total 
+            FROM payments p
+            JOIN orders o ON p.order_id = o.id
+            WHERE p.status = 'Paid' AND o.status != 'Cancelled'`,
+            (err, row) => resolve({ type: 'revenue', val: row ? (row.total || 0) : 0 }))),
         new Promise(resolve => db.get("SELECT COUNT(*) as count FROM products WHERE status != 'Deleted'", (err, row) => resolve({ type: 'products', val: row ? row.count : 0 }))),
 
         // Today's Orders
@@ -475,11 +532,12 @@ adminRouter.get('/stats', (req, res) => {
 
         // Revenue Chart (Last 7 days) - Fill missing dates
         new Promise(resolve => {
-            db.all(`SELECT date(payment_date) as date, SUM(amount) as total 
-                    FROM payments 
-                    WHERE status = 'Paid' AND payment_date >= date('now', '-6 days')
-                    GROUP BY date(payment_date) 
-                    ORDER BY date(payment_date) ASC`,
+            db.all(`SELECT date(p.payment_date) as date, SUM(p.amount_paid) as total 
+                    FROM payments p
+                    JOIN orders o ON p.order_id = o.id
+                    WHERE p.status = 'Paid' AND p.payment_date >= date('now', '-6 days') AND o.status != 'Cancelled'
+                    GROUP BY date(p.payment_date) 
+                    ORDER BY date(p.payment_date) ASC`,
                 (err, rows) => {
                     if (err) return resolve({ type: 'revenue_chart', val: [] });
                     const result = [];

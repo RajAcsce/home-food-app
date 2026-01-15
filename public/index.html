@@ -464,7 +464,9 @@
                 <div id="date-picker-container" style="margin-bottom: 15px;"></div>
                 <div id="delivery-slot-container" style="margin-bottom: 15px;"></div>
                 <h4>Total: <span id="cart-total">₹0</span></h4>
-                <button class="btn" style="width: 100%" onclick="User.placeOrder()">Place Order</button>
+                <div id="cart-actions">
+                    <button class="btn" style="width: 100%" onclick="User.placeOrder()">Place Order</button>
+                </div>
                 <button class="btn btn-secondary" style="width: 100%; margin-top: 10px;"
                     onclick="toggleCart()">Close</button>
             </div>
@@ -579,8 +581,12 @@
                 await loadProfile();
                 await loadMenu();
                 await loadBusinessRates();
+                await loadBusinessRates();
+                // Check if we were editing? No, simple reload clears state.
                 renderCart();
             }
+
+            let editingOrderId = null; // Track if we are editing an order
 
             async function loadProfile() {
                 try {
@@ -737,6 +743,21 @@
                 container.appendChild(summaryDiv);
 
                 document.getElementById('cart-total').textContent = App.formatCurrency(grandTotal);
+
+                // Update Cart Actions (Place vs Update)
+                const actionsContainer = document.getElementById('cart-actions');
+                if (actionsContainer) {
+                    if (editingOrderId) {
+                        actionsContainer.innerHTML = `
+                            <button class="btn" style="width: 100%; background: #e67e22;" onclick="User.placeOrder()">Update Order #${editingOrderId}</button>
+                            <button class="btn btn-secondary" style="width: 100%; margin-top: 5px;" onclick="User.cancelEdit()">Cancel Edit</button>
+                        `;
+                    } else {
+                        actionsContainer.innerHTML = `
+                            <button class="btn" style="width: 100%" onclick="User.placeOrder()">Place Order</button>
+                        `;
+                    }
+                }
 
                 // Render date picker and delivery slot selector
                 renderDatePicker();
@@ -973,24 +994,90 @@
                 let total = subTotal + delivery + handling;
 
                 try {
-                    const res = await App.request('/orders', 'POST', {
-                        items: cart,
-                        total_amount: total,
-                        delivery_slot: selectedSlot,
-                        delivery_date: selectedDate || new Date().toISOString().split('T')[0]
-                    });
-                    App.showToast('Order Placed Successfully! ID: ' + res.orderId);
+                    if (editingOrderId) {
+                        // UPDATE EXISTING ORDER
+                        await App.request(`/orders/${editingOrderId}`, 'PUT', {
+                            items: cart,
+                            total_amount: total,
+                            delivery_slot: selectedSlot,
+                            delivery_date: selectedDate || new Date().toISOString().split('T')[0]
+                        });
+                        App.showToast('Order Updated Successfully!');
+                    } else {
+                        // CREATE NEW ORDER
+                        const res = await App.request('/orders', 'POST', {
+                            items: cart,
+                            total_amount: total,
+                            delivery_slot: selectedSlot,
+                            delivery_date: selectedDate || new Date().toISOString().split('T')[0]
+                        });
+                        App.showToast('Order Placed Successfully! ID: ' + res.orderId);
+                    }
+
+                    // Reset
                     cart = [];
                     selectedSlot = null;
                     selectedDate = null;
+                    editingOrderId = null; // Clear edit mode
                     updateCartUI();
                     toggleCart();
                     App.showTab('user-orders', 'user-tab');
                     loadOrders();
                 } catch (e) {
                     console.error(e);
-                    App.showToast('Failed to place order', 'error');
+                    App.showToast(editingOrderId ? 'Failed to update order' : 'Failed to place order', 'error');
                 }
+            }
+
+            async function editOrder(orderId) {
+                try {
+                    const res = await App.request(`/orders/${orderId}`);
+                    // res contains { order, items, payment, user }
+                    // Check status before proceeding (double check client side)
+                    const allowed = ['Pending', 'Accepted', 'Preparing'];
+                    if (!allowed.includes(res.order.status)) {
+                        return App.showToast('Cannot edit this order anymore', 'error');
+                    }
+
+                    // Populate Cart
+                    cart = res.items.map(i => ({
+                        id: i.product_id,
+                        name: i.product_name,
+                        price: i.unit_price,
+                        quantity: i.quantity
+                    }));
+
+                    // Set Date and Slot
+                    if (res.order.delivery_date) {
+                        selectedDate = res.order.delivery_date;
+                    }
+                    if (res.order.delivery_slot) {
+                        // If it came from DB express might be lowercase or diff format, handle it logic if needed
+                        // Assuming string match for now
+                        selectedSlot = res.order.delivery_slot;
+                    }
+
+                    editingOrderId = orderId;
+
+                    updateCartUI();
+                    toggleCart(); // Open cart to show user
+                    App.showTab('user-browse', 'user-tab'); // Go to menu to add more items
+                    App.showToast(`Editing Order #${orderId}. Add/Remove items.`);
+
+                } catch (e) {
+                    console.error(e);
+                    App.showToast('Failed to load order for editing', 'error');
+                }
+            }
+
+            function cancelEdit() {
+                editingOrderId = null;
+                cart = [];
+                selectedSlot = null;
+                selectedDate = null;
+                updateCartUI();
+                renderCart(); // Refresh UI
+                App.showToast('Edit cancelled');
             }
 
 
@@ -1037,9 +1124,21 @@
                             `).join('');
                         }
 
+
+
+                        // Edit Button Logic
+                        let actionButtons = '';
+                        const editableStatuses = ['Pending', 'Accepted', 'Preparing'];
+                        if (editableStatuses.includes(o.status)) {
+                            actionButtons += `<button class="btn btn-sm" style="background:#3498db; margin-right:10px;" onclick="User.editOrder(${o.id})">Edit Order</button>`;
+                        }
+
                         return `
-                        <div class="card" style="padding:20px;">
-                            <h3 style="margin-bottom:15px; font-size:1.2rem;">Order #${o.id}</h3>
+                            <div class="card" style="padding:20px;">
+                            <h3 style="margin-bottom:15px; font-size:1.2rem; display:flex; justify-content:space-between;">
+                                <span>Order #${o.id}</span>
+                                <div>${actionButtons}</div>
+                            </h3>
                             
                             <div style="display:flex; gap:0;">
                                 <!-- Left Column: Order Items -->
@@ -1080,8 +1179,8 @@
                                     <p style="margin-bottom:8px;"><strong>Payment :</strong> ${o.payment_status || 'Pending'}</p>
                                 </div>
                             </div>
-                        </div>
-                     `
+                        </div >
+            `
                     }).join('');
                 } catch (e) {
                     list.innerHTML = '<p>Error loading orders</p>';
@@ -1099,14 +1198,14 @@
 
                     // Format shop timings
                     const shopTiming = (data.open_time && data.close_time)
-                        ? `From ${formatTime12Hour(data.open_time)} To ${formatTime12Hour(data.close_time)}`
+                        ? `From ${formatTime12Hour(data.open_time)} To ${formatTime12Hour(data.close_time)} `
                         : 'Not Set';
 
                     const weeklyOff = data.weekly_holiday || 'No Holiday';
 
                     // Format lunch timing from break_start and break_end
                     const lunchTiming = (data.break_start && data.break_end)
-                        ? `${formatTime12Hour(data.break_start)} To ${formatTime12Hour(data.break_end)}`
+                        ? `${formatTime12Hour(data.break_start)} To ${formatTime12Hour(data.break_end)} `
                         : 'Not Set';
 
                     container.innerHTML = `
@@ -1118,7 +1217,7 @@
                         <p style="margin-bottom:10px"><strong>Shop Lunch Timing :</strong> ${lunchTiming}</p>
                         <p style="margin-bottom:10px"><strong>Weekly Off :</strong> ${weeklyOff}</p>
                         ${data.licence_doc_url ? `<div style="margin-top:20px"><button class="btn btn-secondary" onclick="User.previewLicence('${data.licence_doc_url}')">View Shop Licence</button></div>` : ''}
-                    `;
+        `;
                 } catch (e) {
                     container.innerHTML = '<p>Error loading details.</p>';
                     console.error(e);
@@ -1132,7 +1231,7 @@
                 const hour = parseInt(hours);
                 const ampm = hour >= 12 ? 'PM' : 'AM';
                 const hour12 = hour % 12 || 12;
-                return `${hour12}:${minutes} ${ampm}`;
+                return `${hour12}:${minutes} ${ampm} `;
             }
 
             function previewLicence(url) {
@@ -1163,7 +1262,12 @@
                 toggleSlotView,
                 onDateChange,
                 filterByFoodType,
-                previewLicence
+                onDateChange,
+                filterByFoodType,
+                previewLicence,
+                editOrder,
+                cancelEdit,
+                get editingOrderId() { return editingOrderId; }
             };
         })();
 
